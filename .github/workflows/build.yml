@@ -1,0 +1,449 @@
+name: Build Peak FPS Counter 1.21
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.8
+
+      - name: Generate project files
+        run: |
+          cat > settings.gradle <<'TS_EOF_0'
+          pluginManagement {
+              repositories {
+                  maven {
+                      name = 'Fabric'
+                      url = 'https://maven.fabricmc.net/'
+                  }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          rootProject.name = 'transparent-skin'
+          TS_EOF_0
+          cat > build.gradle <<'TS_EOF_1'
+          plugins {
+              id 'fabric-loom' version '1.7-SNAPSHOT'
+          }
+
+          version = '1.0.0'
+          group = 'com.vizkovico'
+
+          base {
+              archivesName = 'peak-fpsc'
+          }
+
+          repositories {
+              mavenCentral()
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:1.21"
+              mappings "net.fabricmc:yarn:1.21+build.9:v2"
+              modImplementation "net.fabricmc:fabric-loader:0.16.9"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:0.102.0+1.21"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 21
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          TS_EOF_1
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'TS_EOF_2'
+          {
+            "schemaVersion": 1,
+            "id": "peakfpsc",
+            "version": "${version}",
+            "name": "Peak FPS Counter",
+            "description": "Counter FPS dengan min/avg/max, posisi, ukuran, dan fake FPS. Buka menu dengan /fpsc.",
+            "authors": ["Anonymous"],
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["com.vizkovico.fpsc.FpsCounterMod"]
+            },
+            "depends": {
+              "fabricloader": ">=0.15.0",
+              "minecraft": "1.21",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          TS_EOF_2
+          mkdir -p src/main/java/com/vizkovico/fpsc
+          cat > src/main/java/com/vizkovico/fpsc/FpsCounterMod.java <<'TS_EOF_3'
+          package com.vizkovico.fpsc;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.client.gui.widget.SliderWidget;
+          import net.minecraft.text.Text;
+
+          import java.io.Reader;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayDeque;
+          import java.util.Deque;
+          import java.util.function.IntConsumer;
+
+          public class FpsCounterMod implements ClientModInitializer {
+              private static boolean openRequested = false;
+              private static final Deque<long[]> SAMPLES = new ArrayDeque<>();
+              private static final long WINDOW_MS = 10_000L;
+              private static final Config CFG = new Config();
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+              @Override
+              public void onInitializeClient() {
+                  CFG.load();
+
+                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                          dispatcher.register(ClientCommandManager.literal("fpsc").executes(ctx -> {
+                              openRequested = true;
+                              return 1;
+                          })));
+
+                  ClientTickEvents.END_CLIENT_TICK.register(client -> {
+                      if (openRequested) {
+                          openRequested = false;
+                          client.setScreen(new FpsScreen(null));
+                      }
+                  });
+
+                  HudRenderCallback.EVENT.register((ctx, tickDelta) -> {
+                      try {
+                          render(ctx);
+                      } catch (Throwable ignored) {
+                      }
+                  });
+              }
+
+              // ------------------------------------------------------------------
+              // Statistik: sampel FPS selama 10 detik terakhir
+              // ------------------------------------------------------------------
+              private static int realFps() {
+                  return MinecraftClient.getInstance().getCurrentFps();
+              }
+
+              private static void sample(int fps) {
+                  long now = System.currentTimeMillis();
+                  SAMPLES.addLast(new long[]{now, fps});
+                  while (!SAMPLES.isEmpty() && now - SAMPLES.peekFirst()[0] > WINDOW_MS) {
+                      SAMPLES.removeFirst();
+                  }
+              }
+
+              private static int[] stats() {
+                  if (SAMPLES.isEmpty()) {
+                      int f = realFps();
+                      return new int[]{f, f, f};
+                  }
+                  long sum = 0;
+                  long min = Long.MAX_VALUE;
+                  long max = Long.MIN_VALUE;
+                  for (long[] s : SAMPLES) {
+                      sum += s[1];
+                      min = Math.min(min, s[1]);
+                      max = Math.max(max, s[1]);
+                  }
+                  return new int[]{(int) min, (int) (sum / SAMPLES.size()), (int) max};
+              }
+
+              /** teks yang ditampilkan: fps (asli atau fake) + min/avg/max bila mode lengkap */
+              static String text(int[] st, int shownFps) {
+                  if (CFG.full) {
+                      return shownFps + " FPS (" + st[0] + " MIN | " + st[1] + " AVG | " + st[2] + " MAX)";
+                  }
+                  return shownFps + " FPS";
+              }
+
+              static int shownFps() {
+                  return CFG.fakeOn ? CFG.fakeFps : realFps();
+              }
+
+              private static void render(DrawContext ctx) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (mc.options.hudHidden) {
+                      return;
+                  }
+                  int real = realFps();
+                  sample(real);
+                  int[] st = stats();
+                  String t = text(st, shownFps());
+                  int sw = ctx.getScaledWindowWidth();
+                  int sh = ctx.getScaledWindowHeight();
+                  int x = Math.round(sw * CFG.x / 100f);
+                  int y = Math.round(sh * CFG.y / 100f);
+                  float sx = CFG.scaleW / 100f;
+                  float sy = CFG.scaleH / 100f;
+                  ctx.getMatrices().push();
+                  ctx.getMatrices().translate(x, y, 0);
+                  ctx.getMatrices().scale(sx, sy, 1f);
+                  ctx.drawTextWithShadow(mc.textRenderer, Text.literal(t), 0, 0, 0xFFFFFFFF);
+                  ctx.getMatrices().pop();
+              }
+
+              // ------------------------------------------------------------------
+              // Config: config/peak-fpsc.json
+              // ------------------------------------------------------------------
+              static final class Config {
+                  int x = 1;
+                  int y = 1;
+                  int scaleW = 100;
+                  int scaleH = 100;
+                  boolean full = true;
+                  boolean fakeOn = false;
+                  int fakeFps = 144;
+
+                  Path file() {
+                      return FabricLoader.getInstance().getConfigDir().resolve("peak-fpsc.json");
+                  }
+
+                  void load() {
+                      try {
+                          Path p = file();
+                          if (Files.exists(p)) {
+                              try (Reader r = Files.newBufferedReader(p, StandardCharsets.UTF_8)) {
+                                  Config c = GSON.fromJson(r, Config.class);
+                                  if (c != null) {
+                                      copyFrom(c);
+                                  }
+                              }
+                          }
+                      } catch (Throwable ignored) {
+                      }
+                      sanitize();
+                  }
+
+                  void save() {
+                      try {
+                          Files.writeString(file(), GSON.toJson(this), StandardCharsets.UTF_8);
+                      } catch (Throwable ignored) {
+                      }
+                  }
+
+                  private void copyFrom(Config c) {
+                      x = c.x;
+                      y = c.y;
+                      scaleW = c.scaleW;
+                      scaleH = c.scaleH;
+                      full = c.full;
+                      fakeOn = c.fakeOn;
+                      fakeFps = c.fakeFps;
+                  }
+
+                  void sanitize() {
+                      x = clamp(x, 0, 100);
+                      y = clamp(y, 0, 100);
+                      scaleW = clamp(scaleW, 50, 250);
+                      scaleH = clamp(scaleH, 50, 250);
+                      fakeFps = clamp(fakeFps, 1, 999);
+                  }
+              }
+
+              static int clamp(int v, int lo, int hi) {
+                  return Math.max(lo, Math.min(hi, v));
+              }
+
+              // ------------------------------------------------------------------
+              // Menu /fpsc
+              // ------------------------------------------------------------------
+              static void rr(DrawContext c, int x, int y, int w, int h, int r, int col) {
+                  if (w <= 0 || h <= 0) {
+                      return;
+                  }
+                  r = Math.min(r, Math.min(w, h) / 2);
+                  if (r <= 0) {
+                      c.fill(x, y, x + w, y + h, col);
+                      return;
+                  }
+                  c.fill(x, y + r, x + w, y + h - r, col);
+                  for (int i = 0; i < r; i++) {
+                      double d = r - i - 0.5;
+                      int inset = r - (int) Math.round(Math.sqrt(Math.max(0, r * r - d * d)));
+                      c.fill(x + inset, y + i, x + w - inset, y + i + 1, col);
+                      c.fill(x + inset, y + h - 1 - i, x + w - inset, y + h - i, col);
+                  }
+              }
+
+              static final class Slider extends SliderWidget {
+                  private final String label;
+                  private final int min;
+                  private final int max;
+                  private final IntConsumer setter;
+
+                  Slider(int x, int y, int w, int h, String label, int min, int max, int cur, IntConsumer setter) {
+                      super(x, y, w, h, Text.empty(), (cur - min) / (double) (max - min));
+                      this.label = label;
+                      this.min = min;
+                      this.max = max;
+                      this.setter = setter;
+                  }
+
+                  private int current() {
+                      return min + (int) Math.round(value * (max - min));
+                  }
+
+                  @Override
+                  protected void updateMessage() {
+                      setMessage(Text.empty());
+                  }
+
+                  @Override
+                  protected void applyValue() {
+                      setter.accept(current());
+                  }
+
+                  @Override
+                  public void renderWidget(DrawContext c, int mx, int my, float delta) {
+                      int x = getX();
+                      int y = getY();
+                      int w = getWidth();
+                      int h = getHeight();
+                      rr(c, x, y, w, h, 5, 0x26FFFFFF);
+                      MinecraftClient mc = MinecraftClient.getInstance();
+                      c.drawTextWithShadow(mc.textRenderer, Text.literal(label), x + 6, y + (h - 8) / 2, 0xFFE6E8EB);
+                      String v = String.valueOf(current());
+                      c.drawTextWithShadow(mc.textRenderer, Text.literal(v), x + w - 8 - mc.textRenderer.getWidth(v), y + (h - 8) / 2, 0xFFBFC5CE);
+                      int tx = x + 6;
+                      int tw = w - 12;
+                      int ty = y + h - 4;
+                      rr(c, tx, ty, tw, 3, 1, 0x33FFFFFF);
+                      int fill = (int) Math.round(tw * value);
+                      if (fill > 0) {
+                          rr(c, tx, ty, Math.max(3, fill), 3, 1, 0xFF3B82F6);
+                      }
+                      rr(c, tx + fill - 4, ty - 3, 8, 8, 4, 0xFFFFFFFF);
+                  }
+              }
+
+              static final class FpsScreen extends Screen {
+                  private final Screen parent;
+                  private int cardX;
+                  private int cardY;
+                  private int cardW;
+                  private int cardH;
+
+                  FpsScreen(Screen parent) {
+                      super(Text.literal("FPS Counter"));
+                      this.parent = parent;
+                  }
+
+                  private void btn(int x, int y, int w, int h, Runnable r) {
+                      ButtonWidget b = ButtonWidget.builder(Text.empty(), btn -> r.run()).dimensions(x, y, w, h).build();
+                      b.setAlpha(0f);
+                      this.addDrawableChild(b);
+                  }
+
+                  @Override
+                  protected void init() {
+                      cardW = Math.min(260, this.width - 24);
+                      cardH = 228;
+                      cardX = (this.width - cardW) / 2;
+                      cardY = Math.max(24, (this.height - cardH) / 2 - 10);
+                      int x = cardX + 8;
+                      int w = cardW - 16;
+                      int y = cardY + 34;
+                      btn(x, y, w, 20, () -> CFG.full = !CFG.full);
+                      addDrawableChild(new Slider(x, y + 22, w, 20, "Posisi X (%)", 0, 100, CFG.x, v -> CFG.x = v));
+                      addDrawableChild(new Slider(x, y + 44, w, 20, "Posisi Y (%)", 0, 100, CFG.y, v -> CFG.y = v));
+                      addDrawableChild(new Slider(x, y + 66, w, 20, "Lebar (%)", 50, 250, CFG.scaleW, v -> CFG.scaleW = v));
+                      addDrawableChild(new Slider(x, y + 88, w, 20, "Tinggi (%)", 50, 250, CFG.scaleH, v -> CFG.scaleH = v));
+                      btn(x, y + 110, w, 20, () -> CFG.fakeOn = !CFG.fakeOn);
+                      addDrawableChild(new Slider(x, y + 132, w, 20, "Fake FPS", 1, 999, CFG.fakeFps, v -> CFG.fakeFps = v));
+                      btn(x, cardY + cardH - 28, w, 20, this::close);
+                  }
+
+                  @Override
+                  public void renderBackground(DrawContext context, int mouseX, int mouseY, float delta) {
+                  }
+
+                  @Override
+                  public void render(DrawContext c, int mx, int my, float delta) {
+                      MinecraftClient mc = MinecraftClient.getInstance();
+                      c.fill(0, 0, this.width, this.height, 0x66000000);
+                      rr(c, cardX, cardY, cardW, cardH, 10, 0xD0101418);
+                      c.fill(cardX + 10, cardY + 1, cardX + cardW - 10, cardY + 2, 0x55FFFFFF);
+                      c.drawTextWithShadow(mc.textRenderer, Text.literal("FPS Counter"), cardX + 12, cardY + 9, 0xFFFFFFFF);
+                      c.fill(cardX + 10, cardY + 26, cardX + cardW - 10, cardY + 27, 0x22FFFFFF);
+                      int x = cardX + 8;
+                      int w = cardW - 16;
+                      int y = cardY + 34;
+                      row(c, mc, mx, my, x, y, w, "Mode: " + (CFG.full ? "Lengkap" : "Simpel"));
+                      row(c, mc, mx, my, x, y + 110, w, "Fake FPS: " + (CFG.fakeOn ? "ON" : "OFF"));
+                      String preview = text(stats(), shownFps());
+                      c.drawTextWithShadow(mc.textRenderer, Text.literal("Preview: " + preview), x + 4, y + 158, 0xFFBFC5CE);
+                      c.drawTextWithShadow(mc.textRenderer, Text.literal("Fake FPS hanya tampilan, FPS asli tetap."),
+                              x + 4, y + 172, 0xFF9A9AA0);
+                      row(c, mc, mx, my, x, cardY + cardH - 28, w, "< Tutup");
+                      super.render(c, mx, my, delta);
+                  }
+
+                  private void row(DrawContext c, MinecraftClient mc, int mx, int my, int x, int y, int w, String label) {
+                      boolean hover = mx >= x && mx < x + w && my >= y && my < y + 20;
+                      rr(c, x, y, w, 20, 5, hover ? 0x33FFFFFF : 0x26FFFFFF);
+                      c.drawTextWithShadow(mc.textRenderer, Text.literal(label), x + 6, y + 6, 0xFFE6E8EB);
+                  }
+
+                  @Override
+                  public boolean shouldPause() {
+                      return false;
+                  }
+
+                  @Override
+                  public void close() {
+                      CFG.sanitize();
+                      CFG.save();
+                      if (this.client != null) {
+                          this.client.setScreen(this.parent);
+                      }
+                  }
+              }
+          }
+          TS_EOF_3
+
+      - name: Build
+        run: gradle build --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peak-fpsc-1.21
+          path: build/libs/*.jar
